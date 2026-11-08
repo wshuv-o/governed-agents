@@ -41,6 +41,14 @@ SCHEMA = [
     """CREATE TABLE IF NOT EXISTS outbox (
         id TEXT PRIMARY KEY, person TEXT NOT NULL, text TEXT NOT NULL, run_id TEXT NOT NULL,
         created DOUBLE PRECISION NOT NULL, delivered DOUBLE PRECISION)""",
+    # Phones that get a push when a run starts waiting for approval. One row per Expo push token.
+    """CREATE TABLE IF NOT EXISTS devices (
+        token TEXT PRIMARY KEY, operator TEXT NOT NULL, created DOUBLE PRECISION NOT NULL)""",
+    # Step-up approval challenges. Only a hash of the nonce is stored, so a database read can't
+    # be replayed as an approval. `used` is set once, by a compare-and-set (see redeem_challenge).
+    """CREATE TABLE IF NOT EXISTS challenges (
+        nonce_hash TEXT PRIMARY KEY, run_id TEXT NOT NULL, operator TEXT NOT NULL,
+        actions_hash TEXT NOT NULL, expires DOUBLE PRECISION NOT NULL, used DOUBLE PRECISION)""",
 ]
 
 CLAIMABLE = ("(status = 'queued' OR (status = 'running' AND lease_until < ?)) AND attempts < ?")
@@ -206,6 +214,46 @@ class Store:
     def mark_delivered(self, ids: list[str], at: float) -> None:
         for i in ids:
             self._exec("UPDATE outbox SET delivered = ? WHERE id = ?", (at, i))
+
+
+    # --- devices (push tokens) ---
+    def add_device(self, operator: str, token: str) -> None:
+        """Registering the same token again moves it to the latest operator (a shared phone)."""
+        self._exec("INSERT INTO devices (token, operator, created) VALUES (?, ?, ?) "
+                   "ON CONFLICT (token) DO UPDATE SET operator = excluded.operator, created = excluded.created",
+                   (token, operator, time.time()))
+
+    def remove_device(self, operator: str, token: str) -> bool:
+        return bool(self._exec("DELETE FROM devices WHERE token = ? AND operator = ? RETURNING token",
+                               (token, operator)))
+
+    def device_tokens(self) -> list[str]:
+        return [r[0] for r in self._exec("SELECT token FROM devices ORDER BY created")]
+
+    # --- approval challenges ---
+    def add_challenge(self, nonce_hash: str, run_id: str, operator: str, actions_hash: str,
+                      expires: float) -> None:
+        self._exec("INSERT INTO challenges (nonce_hash, run_id, operator, actions_hash, expires) "
+                   "VALUES (?, ?, ?, ?, ?)", (nonce_hash, run_id, operator, actions_hash, expires))
+
+    def get_challenge(self, nonce_hash: str) -> dict[str, Any] | None:
+        rows = self._exec("SELECT run_id, operator, actions_hash, expires, used FROM challenges "
+                          "WHERE nonce_hash = ?", (nonce_hash,))
+        if not rows:
+            return None
+        r = rows[0]
+        return {"run_id": r[0], "operator": r[1], "actions_hash": r[2], "expires": r[3], "used": r[4]}
+
+    def use_challenge(self, nonce_hash: str, run_id: str, operator: str, now: float) -> str | None:
+        """Mark the challenge used if it is unused, unexpired and bound to this run and operator.
+
+        One UPDATE does both the check and the write, so two requests with the same
+        nonce can't both succeed. Returns the bound actions hash, or None.
+        """
+        rows = self._exec("UPDATE challenges SET used = ? WHERE nonce_hash = ? AND run_id = ? AND operator = ? "
+                          "AND used IS NULL AND expires > ? RETURNING actions_hash",
+                          (now, nonce_hash, run_id, operator, now))
+        return rows[0][0] if rows else None
 
 
 class LeaseLost(Exception):
