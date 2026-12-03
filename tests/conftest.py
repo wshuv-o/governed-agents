@@ -11,5 +11,5 @@ def store_url(tmp_path):
     url = os.environ.get("TEST_DATABASE_URL")
     if not url:
         return f"sqlite:///{tmp_path / 'test.db'}"
-    Store(url)._exec("TRUNCATE runs, events, actions, outbox")
+    Store(url)._exec("TRUNCATE runs, events, actions, outbox, devices, challenges")
     return url

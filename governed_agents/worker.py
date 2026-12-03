@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from .agents import build
 from .guards import Guards
 from .model import from_env
+from .push import notify_awaiting_approval, sender_from_env
 from .runtime import Runtime
 from .store import Store
 
@@ -39,8 +40,10 @@ def main() -> None:
     global last_loop
     store = Store(os.environ.get("DATABASE_URL", "sqlite:///agents.db"))
     registry, _, _ = build(store)
+    sender = sender_from_env()
+    notify = (lambda run_id: notify_awaiting_approval(store, sender, run_id)) if sender else None
     rt = Runtime(store, registry, from_env(), Guards({"leads-private"}),
-                 worker=f"{socket.gethostname()}-{os.getpid()}")
+                 worker=f"{socket.gethostname()}-{os.getpid()}", on_awaiting_approval=notify)
     server = HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "8081"))), Health)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())

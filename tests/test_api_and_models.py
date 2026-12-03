@@ -68,7 +68,13 @@ def test_full_flow_webhook_to_approval_with_audit_trail(api):
 
     queue = client.get("/v1/runs", params={"status": "awaiting_approval"}, headers=OPS).json()
     assert [r["id"] for r in queue] == [run_id]
-    assert client.post(f"/v1/runs/{run_id}/approve", headers=OPS).json() == {"status": "succeeded"}
+    # issue-triage is a write-tier agent, so approval needs a step-up challenge (see test_mobile_api.py).
+    assert client.post(f"/v1/runs/{run_id}/approve", headers=OPS).status_code == 403
+    reviewed = client.get(f"/v1/approvals/{run_id}", headers=OPS).json()["actions_hash"]
+    nonce = client.post(f"/v1/runs/{run_id}/approval-challenge", json={"actions_hash": reviewed},
+                        headers=OPS).json()["challenge"]
+    assert client.post(f"/v1/runs/{run_id}/approve", json={"challenge": nonce},
+                       headers=OPS).json() == {"status": "succeeded"}
     assert client.post(f"/v1/runs/{run_id}/approve", headers=OPS).status_code == 409
     assert module.TRACKER.issues["ENG-1"].labels == ["bug"]
 

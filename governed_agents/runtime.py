@@ -29,10 +29,12 @@ Rules:
 
 class Runtime:
     def __init__(self, store: Store, registry: Registry, model: Model | Callable[[str], Model],
-                 guards: Guards | None = None, worker: str = "worker-1", lease_s: float = 60.0):
+                 guards: Guards | None = None, worker: str = "worker-1", lease_s: float = 60.0,
+                 on_awaiting_approval: Callable[[str], Any] | None = None):
         self.store, self.registry, self.guards = store, registry, guards or Guards()
         self._model = model
         self.worker, self.lease_s = worker, lease_s
+        self.on_awaiting_approval = on_awaiting_approval   # e.g. send a push notification
 
     def model_for(self, agent: str) -> Model:
         return self._model if hasattr(self._model, "complete") else self._model(agent)  # type: ignore
@@ -95,6 +97,11 @@ class Runtime:
         status = "awaiting_approval" if staged else "succeeded"
         self.store.finish(run_id, status, {"answer": answer, "staged_actions": len(staged),
                                            "policy_violations": state["violations"]}, self.worker)
+        if status == "awaiting_approval" and self.on_awaiting_approval:
+            try:
+                self.on_awaiting_approval(run_id)
+            except Exception as e:  # a failed notification must not fail the run; it is still in the queue
+                self.store.log(run_id, "notify_failed", {"error": repr(e)})
         return status
 
     def _dispatch(self, run_id: str, agent: str, call: ToolCall, seen: Seen, state: dict) -> dict[str, Any]:

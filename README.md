@@ -61,7 +61,7 @@ In CI the model is **scripted**, so a safety case can describe a compromised mod
 
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt
-pytest -q                               # 42 tests; set TEST_DATABASE_URL to run them on Postgres
+pytest -q                               # 62 tests; set TEST_DATABASE_URL to run them on Postgres
 python -m governed_agents.evals         # the gate
 
 export WEBHOOK_SECRET=... OPERATOR_KEYS=... ANTHROPIC_API_KEY=...
@@ -74,7 +74,64 @@ python -m governed_agents.worker        # one or more workers
 | `POST /v1/events/{agent}` | Webhook trigger. HMAC-SHA256 signature required; redeliveries with the same `X-Event-Id` are ignored |
 | `GET /v1/runs?status=awaiting_approval` | The approval queue |
 | `GET /v1/runs/{id}` | Run, staged actions and full audit trail |
-| `POST /v1/runs/{id}/approve` · `/reject` | Operator key plus `X-Operator` identity, which is recorded |
+| `POST /v1/runs/{id}/approve` · `/reject` | Operator key plus `X-Operator` identity, which is recorded. Write-tier runs also need a challenge (below) |
+| `GET /v1/approvals` · `/v1/approvals/{id}` | Compact approval view for the phone app |
+| `POST /v1/runs/{id}/approval-challenge` | Single-use nonce for a step-up approval |
+| `POST /v1/devices` · `DELETE /v1/devices/{token}` | Register or remove an Expo push token for this operator |
+
+## Approvals on your phone
+
+`mobile/` is a small Expo (React Native, TypeScript) app for the human gate. It lists the runs waiting for approval and shows what each one would change, and what the agent read before proposing it. The operator approves or rejects from there. Before approving a run from a write-tier agent, the phone asks for Face ID, a fingerprint or the device passcode.
+
+```
+agent stages actions ──► run is awaiting_approval ──► push: "Approval needed" + run id (no content)
+                                                           │
+            operator taps it ──► app signs in, loads the run, shows actions + evidence
+                                                           │
+     POST /approval-challenge {actions_hash it is showing} ──► nonce (60 s, single use,
+                                                           │   bound to run + operator + hash)
+                   biometric check on the phone (local) ───┤
+                                                           ▼
+     POST /approve {challenge} ──► server uses up the nonce, checks the binding, and the gate
+                                   compares the bound hash with the exact list it applies
+```
+
+What the server checks. The app can't skip any of these, because the API enforces them.
+
+| Guarantee | Where | Test that proves it can fail |
+|---|---|---|
+| A write-tier run can't be approved without a challenge | `api.approve` | `test_write_tier_approval_without_a_challenge_is_refused` |
+| A challenge works once | `Store.use_challenge`: one `UPDATE ... WHERE used IS NULL` | `test_replayed_challenge_is_refused` |
+| A challenge expires after 60 s | same `UPDATE`, `expires > now` | `test_expired_challenge_is_refused` |
+| A challenge is bound to one run and one operator | same `UPDATE` | `test_challenge_for_another_run_is_refused_and_not_burned`, `..._another_operator_...` |
+| What gets applied is what the human saw | `gate.approve` hashes the list it is about to apply, after the compare-and-set | `test_actions_changed_after_the_challenge_are_not_applied`, `test_an_added_action_also_counts_as_a_change` |
+| A challenge can't be issued for content that's already stale | `approvals.issue_challenge` | `test_challenge_is_refused_if_the_reviewed_content_is_already_stale` |
+| A push shows nothing sensitive on a lock screen | `push.approval_message` takes only a token and a run id | `test_push_says_only_that_a_run_is_waiting`: it also shows that a leaky message would be caught |
+| A failed push doesn't fail the run | `Runtime.process` logs `notify_failed` | `test_failed_push_does_not_fail_the_run` |
+
+**Biometrics are a presence check, not the security boundary.** `expo-local-authentication` tells the app that someone unlocked the phone. The server can't see that, and a modified app could skip it. The server's guarantee comes from the nonce. An approval must carry a nonce that is fresh, unused, issued to this operator for this run, and bound to the hash of the exact actions that get applied. If anything was swapped in after the human looked, the hashes differ and nothing is applied (`412`). The run goes back into the queue for a fresh review. Drafts-tier runs skip the challenge, but the app still sends the hash it showed, so they get the same swap check.
+
+The nonce is stored only as a SHA-256 hash, so reading the database doesn't give you a usable nonce. There is no device key-pair signature; it was left out to keep the design small. With one, a stolen operator key alone couldn't approve a write-tier run. Today it can: whoever holds the key can request a challenge and use it, because the biometric step happens only on the real phone.
+
+Push is off unless `EXPO_PUSH_ENABLED=true` is set on the worker. It then posts to `https://exp.host/--/api/v2/push/send`, with `EXPO_ACCESS_TOKEN` as a bearer token if set. Tests use `FakePushSender`.
+
+Run it (see `mobile/README.md` for setup):
+
+```bash
+cd mobile && npm install && npx expo start
+npm test                                # 24 Jest tests: API client and the approve/reject flow
+npx tsc --noEmit
+```
+
+Verified so far: `tsc --noEmit` is clean, the 24 Jest tests pass, `npx expo export --platform web` bundles, and `npx expo-doctor` passes 18/18 checks. CI runs `npm ci`, `tsc` and Jest in a `mobile` job.
+
+Limits, honestly:
+- **The app hasn't been run on a phone or an emulator yet.** None was available. The screens are tested with React Native Testing Library and mocked native modules, which doesn't prove the real biometric prompt or push delivery work.
+- Push needs an EAS project ID (`extra.eas.projectId` in `app.json`, from `npx eas-cli init`) and push credentials (APNs/FCM) set up through EAS. Without them the app still works; you pull to refresh. Push and biometrics also need a development build; Expo Go can't fully test them.
+- The operator key is stored in the iOS Keychain or Android Keystore via `expo-secure-store` (`WHEN_UNLOCKED_THIS_DEVICE_ONLY`). That protects it at rest, not on a rooted or jailbroken phone. The key is a shared operator key, not a per-person credential. Real per-person sign-in (OIDC) would be the next step.
+- `expo-secure-store` doesn't work on web, so the web export only proves the code bundles. It isn't a usable web app.
+- Expo SDK 58 declares Node 22.13+. Everything above was run on Node 20.18 and worked; npm does not block on the engines field by default. CI uses Node 20 to match. Moving to Node 22 is the safer long-term setting.
+- Expo's push receipts aren't checked yet, so a token for an uninstalled app isn't removed automatically.
 
 ## Deploy on Google Cloud
 
@@ -94,7 +151,8 @@ CI (`.github/workflows/ci.yml`) runs:
 - the tests on SQLite and on a real Postgres 16;
 - the eval gate, with its report in the job summary;
 - `pip-audit`, `terraform validate` and a Trivy image scan;
-- a read-only container smoke test with a signed and a forged webhook.
+- a read-only container smoke test with a signed and a forged webhook;
+- the phone app's typecheck and Jest tests.
 
 ## Limits and next steps
 

@@ -46,6 +46,24 @@ jobs:
         if: ${{ env.ANTHROPIC_API_KEY != '' }}
         run: python -m governed_agents.judge | tee -a "$GITHUB_STEP_SUMMARY"
 
+  mobile:
+    # The phone app: typecheck and unit tests. No device or emulator runs here.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          # Expo SDK 58 / React Native 0.88 require Node >= 22.13.
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npx jest --ci
+
   terraform:
     runs-on: ubuntu-latest
     defaults:
